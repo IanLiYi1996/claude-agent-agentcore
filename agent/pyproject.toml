@@ -1,0 +1,11 @@
+[project]
+name = "claude-agent-agentcore-runtime"
+version = "0.1.0"
+description = "Claude Agent SDK runtime for Amazon Bedrock AgentCore"
+requires-python = ">=3.11"
+dependencies = [
+    "claude-code-sdk>=0.1.0",
+    "anthropic>=0.40.0",
+    "boto3>=1.35.0",
+    "httpx>=0.27.0",
+]

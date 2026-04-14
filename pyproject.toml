@@ -1,0 +1,18 @@
+[project]
+name = "claude-agent-agentcore"
+version = "0.1.0"
+description = "Claude Agent SDK on Amazon Bedrock AgentCore"
+requires-python = ">=3.11"
+dependencies = [
+    "aws-cdk-lib>=2.170.0",
+    "constructs>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

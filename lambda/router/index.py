@@ -1,0 +1,560 @@
+"""Router Lambda — channel webhooks -> AgentCore invocation.
+
+Handles incoming messages from Telegram, Slack, and Discord, resolves user
+identity via DynamoDB, and dispatches to the AgentCore runtime.
+
+Environment variables (set by CDK):
+    AGENTCORE_RUNTIME_ARN  — AgentCore runtime ARN
+    AGENTCORE_QUALIFIER    — Runtime qualifier / endpoint
+    IDENTITY_TABLE         — DynamoDB table name
+    S3_BUCKET              — User files bucket (for image uploads)
+    SECRET_PREFIX          — Secrets Manager prefix (default: claude-agent)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+import boto3
+from botocore.exceptions import ClientError
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# ---- AWS clients (reused across invocations) -----------------------------
+
+dynamodb = boto3.resource("dynamodb")
+identity_table = dynamodb.Table(os.environ.get("IDENTITY_TABLE", "claude-agent-identity"))
+s3 = boto3.client("s3")
+
+RUNTIME_ARN = os.environ.get("AGENTCORE_RUNTIME_ARN", "")
+QUALIFIER = os.environ.get("AGENTCORE_QUALIFIER", "")
+S3_BUCKET = os.environ.get("S3_BUCKET", "")
+SECRET_PREFIX = os.environ.get("SECRET_PREFIX", "claude-agent")
+
+_agentcore_client: Any = None
+
+
+def _agentcore() -> Any:
+    global _agentcore_client
+    if _agentcore_client is None:
+        _agentcore_client = boto3.client("bedrock-agentcore")
+    return _agentcore_client
+
+
+# --------------------------------------------------------------------------
+# Handler entry point
+# --------------------------------------------------------------------------
+
+def handler(event: dict, context: Any) -> dict:
+    """API Gateway HTTP API v2 handler."""
+    path = event.get("rawPath", "")
+    method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
+
+    logger.info("Incoming request: %s %s", method, path)
+
+    try:
+        # Discord async followup (invoked by ourselves).
+        if event.get("_discord_followup"):
+            _discord_followup(event["_discord_followup"])
+            return _ok({"status": "ok"})
+
+        if path.startswith("/webhook/telegram"):
+            return _handle_telegram(event)
+        elif path.startswith("/webhook/slack"):
+            return _handle_slack(event)
+        elif path.startswith("/webhook/discord"):
+            return _handle_discord(event)
+        elif path == "/health":
+            return _ok({"status": "healthy", "timestamp": int(time.time())})
+        else:
+            return _ok({"error": "Not found"}, status=404)
+    except Exception as exc:
+        logger.exception("Unhandled error")
+        return _ok({"error": str(exc)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# Telegram
+# --------------------------------------------------------------------------
+
+def _handle_telegram(event: dict) -> dict:
+    body = _parse_body(event)
+
+    message = body.get("message") or body.get("edited_message")
+    if not message:
+        return _ok({"status": "ignored"})
+
+    text = message.get("text", "")
+    chat_id = str(message.get("chat", {}).get("id", ""))
+    user_id = str(message.get("from", {}).get("id", ""))
+    username = message.get("from", {}).get("username", "")
+    actor_id = f"telegram:{user_id}"
+
+    if not text.strip():
+        return _ok({"status": "empty"})
+
+    if not _is_allowed(actor_id):
+        logger.info("Blocked message from %s (not in allowlist)", actor_id)
+        return _ok({"status": "blocked"})
+
+    hermes_user_id = _resolve_user(actor_id, username=username)
+    session_id = _build_session_id(hermes_user_id, "telegram")
+
+    images = _download_telegram_photos(message)
+
+    payload = {
+        "action": "chat",
+        "userId": hermes_user_id,
+        "actorId": actor_id,
+        "channel": "telegram",
+        "chatId": chat_id,
+        "message": text,
+        "images": images,
+    }
+
+    agent_response = _invoke_agentcore(session_id, actor_id, payload)
+    _send_telegram_message(chat_id, agent_response)
+
+    return _ok({"status": "ok"})
+
+
+def _download_telegram_photos(message: dict) -> list[dict]:
+    """Download photos from Telegram message and upload to S3."""
+    photos = message.get("photo", [])
+    if not photos:
+        return []
+
+    photo = photos[-1]
+    file_id = photo.get("file_id", "")
+    if not file_id:
+        return []
+
+    try:
+        token = _get_secret("telegram-bot-token")
+        url = f"https://api.telegram.org/bot{token}/getFile?file_id={file_id}"
+        resp = json.loads(urllib.request.urlopen(url, timeout=10).read())
+        file_path = resp.get("result", {}).get("file_path", "")
+        if not file_path:
+            return []
+
+        download_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+        file_data = urllib.request.urlopen(download_url, timeout=30).read()
+
+        ext = file_path.rsplit(".", 1)[-1] if "." in file_path else "jpg"
+        s3_key = f"uploads/{int(time.time())}_{file_id}.{ext}"
+        s3.put_object(Bucket=S3_BUCKET, Key=s3_key, Body=file_data)
+
+        content_type = f"image/{ext}" if ext in ("jpg", "jpeg", "png", "gif", "webp") else "application/octet-stream"
+        return [{"s3Key": s3_key, "contentType": content_type}]
+    except Exception as exc:
+        logger.warning("Failed to download Telegram photo: %s", exc)
+        return []
+
+
+def _send_telegram_message(chat_id: str, text: str) -> None:
+    """Send a message via the Telegram Bot API."""
+    if not text:
+        return
+    token = _get_secret("telegram-bot-token")
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    chunks = _split_message(text, max_len=4096)
+    for chunk in chunks:
+        data = json.dumps({
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": "Markdown",
+        }).encode()
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=15)
+        except Exception as exc:
+            logger.error("Telegram sendMessage failed: %s", exc)
+            # Retry without Markdown parse_mode.
+            data = json.dumps({"chat_id": chat_id, "text": chunk}).encode()
+            req = urllib.request.Request(
+                url, data=data, headers={"Content-Type": "application/json"},
+            )
+            try:
+                urllib.request.urlopen(req, timeout=15)
+            except Exception:
+                logger.error("Telegram sendMessage retry also failed")
+
+
+# --------------------------------------------------------------------------
+# Slack
+# --------------------------------------------------------------------------
+
+def _handle_slack(event: dict) -> dict:
+    body = _parse_body(event)
+
+    if body.get("type") == "url_verification":
+        return _ok({"challenge": body.get("challenge", "")})
+
+    signing_secret = _get_secret("slack-signing-secret")
+    if not _verify_slack_signature(event, signing_secret):
+        return _ok({"error": "Invalid signature"}, status=401)
+
+    slack_event = body.get("event", {})
+    if slack_event.get("type") != "message" or slack_event.get("subtype"):
+        return _ok({"status": "ignored"})
+
+    text = slack_event.get("text", "")
+    channel_id = slack_event.get("channel", "")
+    user_id = slack_event.get("user", "")
+    actor_id = f"slack:{user_id}"
+
+    if not text.strip() or not _is_allowed(actor_id):
+        return _ok({"status": "blocked"})
+
+    hermes_user_id = _resolve_user(actor_id)
+    session_id = _build_session_id(hermes_user_id, "slack")
+
+    payload = {
+        "action": "chat",
+        "userId": hermes_user_id,
+        "actorId": actor_id,
+        "channel": "slack",
+        "chatId": channel_id,
+        "message": text,
+    }
+
+    agent_response = _invoke_agentcore(session_id, actor_id, payload)
+    _send_slack_message(channel_id, agent_response, slack_event.get("ts"))
+
+    return _ok({"status": "ok"})
+
+
+def _verify_slack_signature(event: dict, signing_secret: str) -> bool:
+    """Verify Slack request signing (v0)."""
+    headers = event.get("headers", {})
+    timestamp = headers.get("x-slack-request-timestamp", "")
+    signature = headers.get("x-slack-signature", "")
+    body = event.get("body", "")
+
+    if not timestamp or not signature:
+        return False
+
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+
+    basestring = f"v0:{timestamp}:{body}"
+    computed = "v0=" + hmac.new(
+        signing_secret.encode(), basestring.encode(), hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(computed, signature)
+
+
+def _send_slack_message(channel: str, text: str, thread_ts: str | None = None) -> None:
+    """Post a message to Slack via chat.postMessage."""
+    if not text:
+        return
+    token = _get_secret("slack-bot-token")
+    url = "https://slack.com/api/chat.postMessage"
+    payload: dict[str, Any] = {
+        "channel": channel,
+        "text": text,
+    }
+    if thread_ts:
+        payload["thread_ts"] = thread_ts
+
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    })
+    try:
+        urllib.request.urlopen(req, timeout=15)
+    except Exception as exc:
+        logger.error("Slack chat.postMessage failed: %s", exc)
+
+
+# --------------------------------------------------------------------------
+# Discord
+# --------------------------------------------------------------------------
+
+def _verify_discord_signature(event: dict, public_key_hex: str) -> bool:
+    """Verify Discord Ed25519 request signature."""
+    from nacl.signing import VerifyKey
+    from nacl.exceptions import BadSignatureError
+
+    headers = event.get("headers", {})
+    signature = headers.get("x-signature-ed25519", "")
+    timestamp = headers.get("x-signature-timestamp", "")
+    raw_body = event.get("body", "")
+
+    if event.get("isBase64Encoded") and raw_body:
+        import base64
+        raw_body = base64.b64decode(raw_body).decode("utf-8")
+
+    if not signature or not timestamp:
+        return False
+
+    try:
+        verify_key = VerifyKey(bytes.fromhex(public_key_hex))
+        verify_key.verify(f"{timestamp}{raw_body}".encode(), bytes.fromhex(signature))
+        return True
+    except BadSignatureError:
+        return False
+    except Exception as exc:
+        logger.warning("Discord verify: unexpected error: %s", exc)
+        return False
+
+
+def _handle_discord(event: dict) -> dict:
+    public_key = _get_secret("discord-public-key")
+    if not _verify_discord_signature(event, public_key):
+        return _ok({"error": "Invalid request signature"}, status=401)
+
+    body = _parse_body(event)
+
+    if body.get("type") == 1:
+        return _ok({"type": 1})
+
+    if body.get("type") not in (2, 4):
+        return _ok({"status": "ignored"})
+
+    data = body.get("data", {})
+    options = data.get("options", [])
+    text = ""
+    for opt in options:
+        if opt.get("name") == "message":
+            text = opt.get("value", "")
+            break
+
+    if not text:
+        text = data.get("content", body.get("content", ""))
+
+    user = body.get("member", {}).get("user", body.get("user", {}))
+    user_id = user.get("id", "")
+    channel_id = body.get("channel_id", "")
+    actor_id = f"discord:{user_id}"
+
+    if not text.strip() or not _is_allowed(actor_id):
+        return _ok({"type": 4, "data": {"content": "Access denied."}})
+
+    interaction_token = body.get("token", "")
+    app_id = body.get("application_id", "")
+
+    followup_payload = {
+        "_discord_followup": {
+            "app_id": app_id,
+            "interaction_token": interaction_token,
+            "actor_id": actor_id,
+            "channel_id": channel_id,
+            "text": text,
+        }
+    }
+    lambda_client = boto3.client("lambda")
+    lambda_client.invoke(
+        FunctionName=os.environ.get("AWS_LAMBDA_FUNCTION_NAME", ""),
+        InvocationType="Event",
+        Payload=json.dumps(followup_payload).encode(),
+    )
+
+    return _ok({"type": 5})
+
+
+def _discord_followup(ctx: dict) -> None:
+    """Process Discord interaction asynchronously and edit the deferred response."""
+    app_id = ctx["app_id"]
+    token = ctx["interaction_token"]
+    actor_id = ctx["actor_id"]
+    channel_id = ctx["channel_id"]
+    text = ctx["text"]
+
+    hermes_user_id = _resolve_user(actor_id)
+    session_id = _build_session_id(hermes_user_id, "discord")
+
+    payload = {
+        "action": "chat",
+        "userId": hermes_user_id,
+        "actorId": actor_id,
+        "channel": "discord",
+        "chatId": channel_id,
+        "message": text,
+    }
+
+    agent_response = _invoke_agentcore(session_id, actor_id, payload)
+
+    url = f"https://discord.com/api/v10/webhooks/{app_id}/{token}/messages/@original"
+    content = agent_response[:2000] if agent_response.strip() else "No response from agent."
+    data = json.dumps({"content": content}).encode()
+    req = urllib.request.Request(
+        url, data=data, method="PATCH",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ClaudeAgent/1.0",
+        },
+    )
+    try:
+        urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        logger.error("Discord followup edit failed: %s %s — %s", exc.code, exc.reason, body)
+    except Exception as exc:
+        logger.error("Discord followup edit failed: %s", exc)
+
+
+# --------------------------------------------------------------------------
+# AgentCore invocation
+# --------------------------------------------------------------------------
+
+def _invoke_agentcore(session_id: str, actor_id: str, payload: dict) -> str:
+    """Call InvokeAgentRuntime and return the text response."""
+    try:
+        response = _agentcore().invoke_agent_runtime(
+            agentRuntimeArn=RUNTIME_ARN,
+            runtimeSessionId=session_id,
+            runtimeUserId=actor_id,
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+
+        result = response.get("response", "")
+        if hasattr(result, "read"):
+            result = result.read()
+        if isinstance(result, bytes):
+            result = result.decode("utf-8")
+
+        # Parse SSE format.
+        result = result.strip()
+        if result.startswith("data: "):
+            result = result[6:]
+        if result.startswith('"') and result.endswith('"'):
+            try:
+                result = json.loads(result)
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+        return result
+    except Exception as exc:
+        logger.exception("AgentCore invocation failed")
+        return f"Sorry, I couldn't process your message right now. ({exc})"
+
+
+# --------------------------------------------------------------------------
+# Identity management (DynamoDB)
+# --------------------------------------------------------------------------
+
+def _resolve_user(actor_id: str, username: str = "") -> str:
+    """Look up or create a user in the DynamoDB identity table."""
+    try:
+        resp = identity_table.get_item(
+            Key={"PK": f"CHANNEL#{actor_id}", "SK": "PROFILE"},
+        )
+        if "Item" in resp:
+            return resp["Item"]["userId"]
+    except ClientError:
+        pass
+
+    user_id = f"user_{hashlib.sha256(actor_id.encode()).hexdigest()[:16]}"
+    now = int(time.time())
+
+    try:
+        identity_table.put_item(Item={
+            "PK": f"CHANNEL#{actor_id}",
+            "SK": "PROFILE",
+            "userId": user_id,
+            "username": username,
+            "createdAt": now,
+        })
+        identity_table.put_item(Item={
+            "PK": f"USER#{user_id}",
+            "SK": f"CHANNEL#{actor_id}",
+            "actorId": actor_id,
+            "createdAt": now,
+        })
+    except ClientError as exc:
+        logger.error("Failed to create identity: %s", exc)
+
+    return user_id
+
+
+def _is_allowed(actor_id: str) -> bool:
+    """Check whether *actor_id* is on the allowlist."""
+    if not os.environ.get("IDENTITY_TABLE"):
+        return True
+    try:
+        resp = identity_table.get_item(
+            Key={"PK": f"ALLOW#{actor_id}", "SK": "ALLOW"},
+        )
+        return "Item" in resp
+    except ClientError:
+        return False
+
+
+def _build_session_id(user_id: str, channel: str) -> str:
+    """Build an AgentCore session ID (must be >= 33 characters)."""
+    base = f"{user_id}:{channel}"
+    if len(base) < 33:
+        base = base + ":" + "0" * (33 - len(base) - 1)
+    return base
+
+
+# --------------------------------------------------------------------------
+# Secrets Manager (with in-memory cache)
+# --------------------------------------------------------------------------
+
+_secrets_cache: dict[str, str] = {}
+
+
+def _get_secret(name: str) -> str:
+    """Retrieve a secret from AWS Secrets Manager (cached per Lambda container)."""
+    if name in _secrets_cache:
+        return _secrets_cache[name]
+
+    sm = boto3.client("secretsmanager")
+    resp = sm.get_secret_value(SecretId=f"{SECRET_PREFIX}/{name}")
+    value = resp["SecretString"]
+    _secrets_cache[name] = value
+    return value
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def _parse_body(event: dict) -> dict:
+    body = event.get("body", "{}")
+    if isinstance(body, str):
+        if event.get("isBase64Encoded"):
+            import base64
+            body = base64.b64decode(body).decode()
+        return json.loads(body) if body else {}
+    return body
+
+
+def _split_message(text: str, max_len: int = 4096) -> list[str]:
+    """Split a long message into chunks that fit within *max_len*."""
+    if len(text) <= max_len:
+        return [text]
+    chunks = []
+    while text:
+        if len(text) <= max_len:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, max_len)
+        if split_at == -1:
+            split_at = max_len
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip("\n")
+    return chunks
+
+
+def _ok(body: dict, status: int = 200) -> dict:
+    return {
+        "statusCode": status,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps(body),
+    }
